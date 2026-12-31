@@ -28,7 +28,7 @@ def dataframe_to_records(df):
 
 
 def validate_input(data):
-    """Validate the overall structure before database loading."""
+    """Validate input structure and required columns before DB loading."""
 
     if not isinstance(data, dict):
         raise DatabaseLoadError(
@@ -59,48 +59,67 @@ def validate_input(data):
             "Assays must be a dictionary."
         )
 
-    required_study_columns = {"study_id", "study_name"}
-    required_subject_columns = {
-        "subject_id", "study_id", "age", "sex"
+    studies = data["studies"]
+    subjects = data["subjects"]
+    assays = data["assays"]
+
+    # ----------------------------------------------
+    # Study metadata validation
+    # ----------------------------------------------
+
+    required_study_columns = {
+        "study_id",
+        "study_name"
     }
 
-    missing = required_study_columns - set(data["studies"].columns)
+    missing = required_study_columns - set(studies.columns)
 
     if missing:
         raise DatabaseLoadError(
             f"Missing study columns: {sorted(missing)}"
         )
 
-    missing = required_subject_columns - set(data["subjects"].columns)
+    if studies["study_id"].isna().any():
+        raise DatabaseLoadError(
+            "Study metadata contains missing study IDs."
+        )
+
+    if studies["study_id"].duplicated().any():
+        raise DatabaseLoadError(
+            "Duplicate study IDs found."
+        )
+
+    # ----------------------------------------------
+    # Subject metadata validation
+    # ----------------------------------------------
+
+    required_subject_columns = {
+        "subject_id",
+        "study_id",
+        "age",
+        "sex"
+    }
+
+    missing = required_subject_columns - set(subjects.columns)
 
     if missing:
         raise DatabaseLoadError(
             f"Missing subject columns: {sorted(missing)}"
         )
 
-    if data["studies"]["study_id"].isna().any():
-        raise DatabaseLoadError(
-            "Study metadata contains missing study IDs."
-        )
-
-    if data["studies"]["study_id"].duplicated().any():
-        raise DatabaseLoadError(
-            "Duplicate study IDs found."
-        )
-
-    if data["subjects"]["subject_id"].isna().any():
+    if subjects["subject_id"].isna().any():
         raise DatabaseLoadError(
             "Subject metadata contains missing subject IDs."
         )
 
-    if data["subjects"]["subject_id"].duplicated().any():
+    if subjects["subject_id"].duplicated().any():
         raise DatabaseLoadError(
             "Duplicate subject IDs found."
         )
 
-    valid_study_ids = set(data["studies"]["study_id"])
+    valid_study_ids = set(studies["study_id"])
 
-    subject_study_ids = set(data["subjects"]["study_id"])
+    subject_study_ids = set(subjects["study_id"])
 
     unknown_studies = subject_study_ids - valid_study_ids
 
@@ -110,6 +129,90 @@ def validate_input(data):
             f"{sorted(unknown_studies)}"
         )
 
+    # ----------------------------------------------
+    # Assay validation
+    # ----------------------------------------------
+
+    supported_assays = {"ADA", "TAB", "NAB", "PK"}
+
+    for assay_type, assay_data in assays.items():
+
+        assay_type = str(assay_type).upper()
+
+        if assay_type not in supported_assays:
+            raise DatabaseLoadError(
+                f"Unsupported assay type: {assay_type}"
+            )
+
+        if not isinstance(assay_data, dict):
+            raise DatabaseLoadError(
+                f"Invalid assay structure: {assay_type}"
+            )
+
+        if "samples" not in assay_data or "results" not in assay_data:
+            raise DatabaseLoadError(
+                f"Missing samples or results for {assay_type}"
+            )
+
+        samples = assay_data["samples"]
+        results = assay_data["results"]
+
+        if not isinstance(samples, pd.DataFrame):
+            raise DatabaseLoadError(
+                f"Samples for {assay_type} must be a DataFrame."
+            )
+
+        if not isinstance(results, pd.DataFrame):
+            raise DatabaseLoadError(
+                f"Results for {assay_type} must be a DataFrame."
+            )
+
+        # Required result columns
+
+        if assay_type in {"ADA", "TAB", "NAB"}:
+
+            required_columns = {
+                "sample_id",
+                "screening",
+                "confirmatory",
+                "titer"
+            }
+
+            if assay_type == "NAB":
+                required_columns.add("inhibition_percent")
+
+        else:
+
+            required_columns = {
+                "sample_id",
+                "timepoint_hr",
+                "concentration",
+                "blq_flag"
+            }
+
+            # Support the alternative concentration column name
+            if (
+                "concentration_ng_ml" in results.columns
+                and "concentration" not in results.columns
+            ):
+                required_columns.remove("concentration")
+                required_columns.add("concentration_ng_ml")
+
+        missing_columns = required_columns - set(results.columns)
+
+        if missing_columns:
+
+            error_type = (
+                "Missing PK columns"
+                if assay_type == "PK"
+                else "Missing immunogenicity columns"
+            )
+
+            raise DatabaseLoadError(
+                f"{error_type} for {assay_type}: "
+                f"{sorted(missing_columns)}"
+            )
+
 
 def upsert_records(
     connection,
@@ -118,9 +221,7 @@ def upsert_records(
     conflict_columns,
     update_columns=None
 ):
-    """
-    Insert records or update existing records when a conflict occurs.
-    """
+    """Insert records or update existing records on conflict."""
 
     if not records:
         return
@@ -153,40 +254,18 @@ def upsert_records(
 # --------------------------------------------------
 
 def load_data(data):
-    """
-    Load standardised biomarker data into PostgreSQL.
+    """Load validated biomarker data into PostgreSQL."""
 
-    Expected structure:
-
-        {
-            "studies": DataFrame,
-            "subjects": DataFrame,
-            "assays": {
-                "ADA": {
-                    "samples": DataFrame,
-                    "results": DataFrame
-                },
-                "TAB": {
-                    "samples": DataFrame,
-                    "results": DataFrame
-                },
-                "NAB": {
-                    "samples": DataFrame,
-                    "results": DataFrame
-                },
-                "PK": {
-                    "samples": DataFrame,
-                    "results": DataFrame
-                }
-            }
-        }
-    """
-
+    # Validate everything before database operations
     validate_input(data)
 
     studies = data["studies"]
     subjects = data["subjects"]
     assays = data["assays"]
+
+    # ----------------------------------------------
+    # Reflect database tables
+    # ----------------------------------------------
 
     metadata = MetaData()
 
@@ -222,27 +301,23 @@ def load_data(data):
     immuno_table = metadata.tables["immunogenicity_results"]
     pk_table = metadata.tables["pk_results"]
 
-    # --------------------------------------------------
-    # 1. Prepare study records
-    # --------------------------------------------------
+    # ----------------------------------------------
+    # Prepare metadata records
+    # ----------------------------------------------
 
     study_records = dataframe_to_records(studies)
 
-    # --------------------------------------------------
-    # 2. Prepare subject records
-    # --------------------------------------------------
-
     subject_records = dataframe_to_records(subjects)
 
-    # --------------------------------------------------
-    # 3. Load everything in one transaction
-    # --------------------------------------------------
+    # ----------------------------------------------
+    # Load everything in one transaction
+    # ----------------------------------------------
 
     with engine.begin() as connection:
 
-        # ----------------------------------------------
+        # ------------------------------------------
         # Study metadata
-        # ----------------------------------------------
+        # ------------------------------------------
 
         upsert_records(
             connection,
@@ -252,9 +327,9 @@ def load_data(data):
             update_columns=["study_name"]
         )
 
-        # ----------------------------------------------
+        # ------------------------------------------
         # Subject metadata
-        # ----------------------------------------------
+        # ------------------------------------------
 
         upsert_records(
             connection,
@@ -268,45 +343,21 @@ def load_data(data):
             ]
         )
 
-        # ----------------------------------------------
+        # ------------------------------------------
         # Assay data
-        # ----------------------------------------------
+        # ------------------------------------------
 
         for assay_type, assay_data in assays.items():
 
             assay_type = str(assay_type).upper()
 
-            if assay_type not in {"ADA", "TAB", "NAB", "PK"}:
-                raise DatabaseLoadError(
-                    f"Unsupported assay type: {assay_type}"
-                )
-
-            if not isinstance(assay_data, dict):
-                raise DatabaseLoadError(
-                    f"Invalid assay structure: {assay_type}"
-                )
-
-            if "samples" not in assay_data or "results" not in assay_data:
-                raise DatabaseLoadError(
-                    f"Missing samples or results for {assay_type}"
-                )
-
+            # Work on copies to preserve original input
             samples = assay_data["samples"].copy(deep=True)
             results = assay_data["results"].copy(deep=True)
 
-            if not isinstance(samples, pd.DataFrame):
-                raise DatabaseLoadError(
-                    f"Samples for {assay_type} must be a DataFrame."
-                )
-
-            if not isinstance(results, pd.DataFrame):
-                raise DatabaseLoadError(
-                    f"Results for {assay_type} must be a DataFrame."
-                )
-
-            # ------------------------------------------
+            # --------------------------------------
             # Sample metadata
-            # ------------------------------------------
+            # --------------------------------------
 
             samples["assay_type"] = assay_type
 
@@ -326,36 +377,12 @@ def load_data(data):
                 ]
             )
 
-            # ------------------------------------------
+            # --------------------------------------
             # Immunogenicity results: ADA, TAB, NAB
-            # ------------------------------------------
-
+            # --------------------------------------
 
             if assay_type in {"ADA", "TAB", "NAB"}:
 
-                # Required columns common to immunogenicity assays
-                required_columns = [
-                    "sample_id",
-                    "screening",
-                    "confirmatory",
-                    "titer"
-                ]
-
-                # NAB additionally requires inhibition percentage
-                if assay_type == "NAB":
-                    required_columns.append("inhibition_percent")
-
-                missing_columns = (
-                    set(required_columns) - set(results.columns)
-                )
-
-                if missing_columns:
-                    raise DatabaseLoadError(
-                        f"Missing immunogenicity columns for "
-                        f"{assay_type}: {sorted(missing_columns)}"
-                    )
-
-                # Optional columns are included only when available
                 immuno_columns = [
                     "sample_id",
                     "screening",
@@ -387,10 +414,9 @@ def load_data(data):
                     update_columns=update_columns
                 )
 
-
-            # ------------------------------------------
+            # --------------------------------------
             # PK results
-            # ------------------------------------------
+            # --------------------------------------
 
             elif assay_type == "PK":
 
@@ -398,7 +424,6 @@ def load_data(data):
                     "concentration_ng_ml" in results.columns
                     and "concentration" not in results.columns
                 ):
-
                     results = results.rename(
                         columns={
                             "concentration_ng_ml": "concentration"
@@ -411,15 +436,6 @@ def load_data(data):
                     "concentration",
                     "blq_flag"
                 ]
-
-                missing_columns = (
-                    set(pk_columns) - set(results.columns)
-                )
-
-                if missing_columns:
-                    raise DatabaseLoadError(
-                        f"Missing PK columns: {sorted(missing_columns)}"
-                    )
 
                 results = results[pk_columns]
 

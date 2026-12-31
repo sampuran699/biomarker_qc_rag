@@ -11,6 +11,19 @@ class StandardisationError(Exception):
 # Helper functions
 # --------------------------------------------------
 
+def validate_required_columns(df, required_columns, dataframe_name):
+    """Ensure a DataFrame contains all required columns."""
+
+    missing_columns = set(required_columns) - set(df.columns)
+
+    if missing_columns:
+        raise StandardisationError(
+            f"Missing columns in {dataframe_name}: "
+            f"{sorted(missing_columns)}"
+        )
+
+    return df
+
 def clean_text(df, columns):
     """Remove leading/trailing whitespace from text columns."""
 
@@ -163,19 +176,15 @@ def convert_time(series, column_name):
 
 def standardise_studies(studies):
 
+    validate_required_columns(
+        studies,
+        ["study_id", "study_name"],
+        "study metadata"
+    )
+
     df = studies.copy(deep=True)
 
-    required_columns = {
-        "study_id",
-        "study_name"
-    }
-
-    missing_columns = required_columns - set(df.columns)
-
-    if missing_columns:
-        raise StandardisationError(
-            f"Missing study columns: {sorted(missing_columns)}"
-        )
+    
 
     df = clean_text(
         df,
@@ -201,6 +210,12 @@ def standardise_studies(studies):
 # --------------------------------------------------
 
 def standardise_subjects(subjects):
+
+    validate_required_columns(
+        subjects,
+        ["subject_id", "study_id", "age", "sex"],
+        "subject metadata"
+)
 
     df = subjects.copy(deep=True)
 
@@ -250,6 +265,12 @@ def standardise_subjects(subjects):
 # --------------------------------------------------
 
 def standardise_samples(samples):
+
+    validate_required_columns(
+        samples,
+        ["sample_id", "subject_id", "visit", "date_drawn", "time_drawn"],
+        "sample metadata"
+    )
 
     df = samples.copy(deep=True)
 
@@ -316,6 +337,22 @@ def standardise_samples(samples):
 
 def standardise_immunogenicity_results(results, assay_type):
 
+    required_columns = [
+        "sample_id",
+        "screening",
+        "confirmatory",
+        "titer"
+    ]
+
+    if assay_type == "NAB":
+        required_columns.append("inhibition_percent")
+
+    validate_required_columns(
+        results,
+        required_columns,
+        f"{assay_type} results"
+    )
+
     df = results.copy(deep=True)
 
     text_columns = [
@@ -356,6 +393,17 @@ def standardise_immunogenicity_results(results, assay_type):
 # --------------------------------------------------
 
 def standardise_pk_results(results):
+
+    validate_required_columns(
+        results,
+        [
+            "sample_id",
+            "blq_flag",
+            "timepoint_hr",
+            "concentration_ng_ml"
+        ],
+        "PK results"
+    )
 
     df = results.copy(deep=True)
 

@@ -125,14 +125,16 @@ def validate_identifiers(df, column, file_path, unique=False):
         )
 
 
+
 def find_results_file(results_dir, assay_type):
-    """Locate the assay results CSV."""
+    """Locate the assay results CSV, case-insensitively."""
 
     expected_name = f"{assay_type}_results.csv".lower()
 
     matching_files = [
-        file for file in results_dir.glob("*.csv")
-        if file.name.lower() == expected_name
+        file
+        for file in results_dir.iterdir()
+        if file.is_file() and file.name.lower() == expected_name
     ]
 
     if len(matching_files) == 0:
@@ -147,6 +149,7 @@ def find_results_file(results_dir, assay_type):
         )
 
     return matching_files[0]
+
 
 
 def load_study_metadata(input_dir):

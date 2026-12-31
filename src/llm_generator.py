@@ -78,16 +78,17 @@ def generate_answer(prompt, client=None, model_name=MODEL_NAME):
             return f"Gemini client/API error: {error}"
 
 
+
 def select_investigation_query(
     question,
     client=None,
     model_name=MODEL_NAME
 ):
     """
-    Select the most relevant predefined SQL investigation query.
+    Select a predefined SQL investigation query.
 
-    Gemini can only return a query name from AVAILABLE_QUERIES,
-    or 'none' if no database query is required.
+    Retries temporary server errors up to three times.
+    Returns None for invalid responses or client/API errors.
     """
 
     if client is None:
@@ -137,18 +138,48 @@ Answer: none
 Return only one query name or none.
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt
-    )
+    max_attempts = 3
 
-    selected_query = response.text.strip().lower()
+    for attempt in range(1, max_attempts + 1):
 
-    # Validate Gemini's selection against our registry.
-    if selected_query not in AVAILABLE_QUERIES:
-        return None
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt
+            )
 
-    return selected_query
+            if not response.text:
+                return None
+
+            selected_query = response.text.strip().lower()
+
+            if selected_query not in AVAILABLE_QUERIES:
+                return None
+
+            return selected_query
+
+        except errors.ServerError as error:
+
+            if attempt == max_attempts:
+                print(
+                    "Gemini query selection unavailable after "
+                    f"{max_attempts} attempts: {error}"
+                )
+                return None
+
+            wait_time = attempt * 5
+
+            print(
+                f"Gemini server error. Retrying in "
+                f"{wait_time} seconds..."
+            )
+
+            time.sleep(wait_time)
+
+        except errors.ClientError:
+            return None
+
+    return None
 
 
 

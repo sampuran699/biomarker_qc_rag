@@ -2,7 +2,6 @@
 from sqlalchemy import text
 
 from src.database import engine
-from src.embedding_generator import load_embedding_model
 
 
 def retrieve_relevant_chunks(
@@ -14,16 +13,21 @@ def retrieve_relevant_chunks(
     Retrieve relevant knowledge-base chunks using cosine similarity.
     """
 
-    if not question or not question.strip():
-        raise ValueError("Question cannot be empty.")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Question must be a non-empty string.")
 
-    if top_k < 1:
-        raise ValueError("top_k must be at least 1.")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be a positive integer.")
 
     question_embedding = model.encode(
         question,
         normalize_embeddings=True
     )
+
+    if not hasattr(question_embedding, "tolist"):
+        raise ValueError(
+            "Question embedding must support conversion to a list."
+        )
 
     query = text("""
         SELECT
@@ -49,40 +53,3 @@ def retrieve_relevant_chunks(
         ).mappings().all()
 
     return [dict(row) for row in results]
-
-
-
-if __name__ == "__main__":
-
-    print("Loading embedding model...")
-
-    model = load_embedding_model()
-
-    test_questions = [
-        "Why are repeated PK records flagged as warnings?",
-        "What happens when a sample references a subject that does not exist?",
-        "What are the valid screening and confirmatory values?",
-        "When should a missing assay result cause pipeline failure?",
-        "What is the difference between an error and a warning?",
-        "What conditions make a PK concentration invalid?"
-    ]
-
-    for question in test_questions:
-
-        print("\n" + "=" * 80)
-        print(f"QUESTION: {question}")
-
-        results = retrieve_relevant_chunks(
-            question=question,
-            model=model,
-            top_k=3
-        )
-
-        for rank, result in enumerate(results, start=1):
-
-            print(
-                f"\nRank {rank}: {result['section']}"
-                f" | Similarity: {result['similarity']:.4f}"
-            )
-
-            print(result["content"][:250])

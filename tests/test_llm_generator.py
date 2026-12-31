@@ -523,3 +523,261 @@ def test_answer_with_rag_loads_embedding_model_when_missing():
 
     mock_model.assert_called_once()
     assert result["answer"] == "Test answer"
+
+# --------------------------------------------------
+# Additional edge-case and workflow tests
+# --------------------------------------------------
+
+def test_generate_answer_creates_client_when_missing():
+    """A Gemini client should be created when none is supplied."""
+
+    client = MagicMock()
+    client.models.generate_content.return_value.text = "Generated answer"
+
+    with patch.object(
+        llm_generator,
+        "create_gemini_client",
+        return_value=client
+    ) as mock_create:
+
+        result = llm_generator.generate_answer("Test prompt")
+
+    mock_create.assert_called_once()
+    assert result == "Generated answer"
+
+
+def test_select_investigation_query_creates_client_when_missing():
+    """Query selection should create a client when none is supplied."""
+
+    client = MagicMock()
+    client.models.generate_content.return_value.text = "qc_summary"
+
+    with patch.object(
+        llm_generator,
+        "create_gemini_client",
+        return_value=client
+    ) as mock_create:
+
+        result = llm_generator.select_investigation_query(
+            "Which QC checks failed?"
+        )
+
+    mock_create.assert_called_once()
+    assert result == "qc_summary"
+
+
+def test_build_rag_prompt_handles_non_serializable_sql_values():
+    """Non-JSON SQL values should be converted using default=str."""
+
+    from datetime import datetime
+
+    sql_context = {
+        "records": [
+            {"run_time": datetime(2026, 12, 31, 10, 30)}
+        ]
+    }
+
+    prompt = llm_generator.build_rag_prompt(
+        question="Show pipeline history",
+        retrieved_chunks=[],
+        sql_context=sql_context
+    )
+
+    assert "2026-12-31" in prompt
+
+
+def test_answer_with_rag_records_empty_query_results():
+    """An investigation returning no records should report zero."""
+
+    with patch.object(
+        llm_generator,
+        "retrieve_relevant_chunks",
+        return_value=[]
+    ):
+
+        with patch.object(
+            llm_generator,
+            "select_investigation_query",
+            return_value="invalid_pk"
+        ):
+
+            with patch.object(
+                llm_generator,
+                "run_investigation_query",
+                return_value=[]
+            ):
+
+                with patch.object(
+                    llm_generator,
+                    "generate_answer",
+                    return_value="No invalid PK records detected."
+                ):
+
+                    result = llm_generator.answer_with_rag(
+                        "Are there invalid PK records?",
+                        embedding_model=MagicMock(),
+                        client=MagicMock()
+                    )
+
+    assert result["sql_context"]["records_returned"] == 0
+    assert result["sql_context"]["records"] == []
+
+
+def test_answer_with_rag_passes_question_to_retriever():
+    """The original question should be passed to document retrieval."""
+
+    embedding_model = MagicMock()
+
+    with patch.object(
+        llm_generator,
+        "retrieve_relevant_chunks",
+        return_value=[]
+    ) as mock_retriever:
+
+        with patch.object(
+            llm_generator,
+            "select_investigation_query",
+            return_value=None
+        ):
+
+            with patch.object(
+                llm_generator,
+                "generate_answer",
+                return_value="Test answer"
+            ):
+
+                llm_generator.answer_with_rag(
+                    "Explain ADA assay QC",
+                    embedding_model=embedding_model,
+                    client=MagicMock(),
+                    top_k=7
+                )
+
+    mock_retriever.assert_called_once_with(
+        "Explain ADA assay QC",
+        embedding_model,
+        top_k=7
+    )
+
+
+def test_answer_with_rag_propagates_retrieval_failure():
+    """A document retrieval failure should not be silently ignored."""
+
+    with patch.object(
+        llm_generator,
+        "retrieve_relevant_chunks",
+        side_effect=RuntimeError("Vector database unavailable")
+    ):
+
+        with pytest.raises(
+            RuntimeError,
+            match="Vector database unavailable"
+        ):
+            llm_generator.answer_with_rag(
+                "Explain ADA assay QC",
+                embedding_model=MagicMock(),
+                client=MagicMock()
+            )
+
+def test_select_investigation_query_retries_server_errors():
+    """Temporary server errors should be retried before succeeding."""
+
+    class FakeServerError(Exception):
+        pass
+
+    client = MagicMock()
+
+    client.models.generate_content.side_effect = [
+        FakeServerError("Temporary failure"),
+        FakeServerError("Temporary failure"),
+        MagicMock(text="invalid_pk")
+    ]
+
+    with patch.object(
+        llm_generator.errors,
+        "ServerError",
+        FakeServerError
+    ):
+        with patch.object(
+            llm_generator.time,
+            "sleep"
+        ) as mock_sleep:
+
+            result = llm_generator.select_investigation_query(
+                "Are there invalid PK records?",
+                client=client
+            )
+
+    assert result == "invalid_pk"
+    assert client.models.generate_content.call_count == 3
+
+    assert [
+        call.args[0] for call in mock_sleep.call_args_list
+    ] == [5, 10]
+
+
+def test_select_investigation_query_returns_none_after_max_retries():
+    """Three failed server attempts should return None."""
+
+    class FakeServerError(Exception):
+        pass
+
+    client = MagicMock()
+
+    client.models.generate_content.side_effect = (
+        FakeServerError("Server unavailable")
+    )
+
+    with patch.object(
+        llm_generator.errors,
+        "ServerError",
+        FakeServerError
+    ):
+        with patch.object(llm_generator.time, "sleep"):
+            result = llm_generator.select_investigation_query(
+                "Show QC status",
+                client=client
+            )
+
+    assert result is None
+    assert client.models.generate_content.call_count == 3
+
+
+def test_select_investigation_query_handles_client_error():
+    """Permanent client/API errors should return None."""
+
+    class FakeClientError(Exception):
+        pass
+
+    client = MagicMock()
+
+    client.models.generate_content.side_effect = (
+        FakeClientError("Invalid API request")
+    )
+
+    with patch.object(
+        llm_generator.errors,
+        "ClientError",
+        FakeClientError
+    ):
+        result = llm_generator.select_investigation_query(
+            "Show QC status",
+            client=client
+        )
+
+    assert result is None
+    assert client.models.generate_content.call_count == 1
+
+
+def test_select_investigation_query_handles_empty_response():
+    """An empty Gemini response should not cause an AttributeError."""
+
+    client = MagicMock()
+    client.models.generate_content.return_value.text = None
+
+    result = llm_generator.select_investigation_query(
+        "Show QC status",
+        client=client
+    )
+
+    assert result is None

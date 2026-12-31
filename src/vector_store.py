@@ -12,7 +12,13 @@ from src.embedding_generator import (
 def store_embeddings(embedded_chunks):
     """
     Insert or update document chunks and embeddings in PostgreSQL.
+
+    Returns:
+        int: Number of chunks processed.
     """
+
+    if not embedded_chunks:
+        return 0
 
     query = text("""
         INSERT INTO document_chunks (
