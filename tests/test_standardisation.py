@@ -150,6 +150,10 @@ def test_pk_standardisation():
 def test_raw_data_is_not_modified():
 
     raw_data = {
+        "studies": pd.DataFrame({
+            "study_id": ["STUDY_001"],
+            "study_name": ["Test Study"]
+        }),
         "subjects": pd.DataFrame({
             "subject_id": [" SUB_001 "],
             "study_id": ["STUDY_001"],

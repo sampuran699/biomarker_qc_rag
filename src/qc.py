@@ -7,6 +7,10 @@ class QCError(Exception):
     pass
 
 
+# --------------------------------------------------
+# Helper functions
+# --------------------------------------------------
+
 def is_missing(series):
     """Identify null and blank string values."""
     return series.isna() | (
@@ -40,11 +44,81 @@ def add_issue(
     })
 
 
+# --------------------------------------------------
+# Structural validation
+# --------------------------------------------------
+
+def validate_qc_input(data):
+
+    if not isinstance(data, dict):
+        raise QCError("Input must be a dictionary.")
+
+    required_keys = {"studies", "subjects", "assays"}
+
+    missing_keys = required_keys - set(data.keys())
+
+    if missing_keys:
+        raise QCError(
+            f"Missing input sections: {sorted(missing_keys)}"
+        )
+
+    if not isinstance(data["studies"], pd.DataFrame):
+        raise QCError("Studies must be a DataFrame.")
+
+    if not isinstance(data["subjects"], pd.DataFrame):
+        raise QCError("Subjects must be a DataFrame.")
+
+    if not isinstance(data["assays"], dict):
+        raise QCError("Assays must be a dictionary.")
+
+    required_study_columns = {"study_id", "study_name"}
+    required_subject_columns = {
+        "subject_id", "study_id", "age", "sex"
+    }
+
+    missing = required_study_columns - set(data["studies"].columns)
+
+    if missing:
+        raise QCError(
+            f"Missing study columns: {sorted(missing)}"
+        )
+
+    missing = required_subject_columns - set(data["subjects"].columns)
+
+    if missing:
+        raise QCError(
+            f"Missing subject columns: {sorted(missing)}"
+        )
+
+    if data["studies"]["study_id"].isna().any():
+        raise QCError("Study metadata contains missing study IDs.")
+
+    if data["subjects"]["subject_id"].isna().any():
+        raise QCError("Subject metadata contains missing subject IDs.")
+
+    valid_studies = set(data["studies"]["study_id"])
+
+    unknown_studies = (
+        set(data["subjects"]["study_id"]) - valid_studies
+    )
+
+    if unknown_studies:
+        raise QCError(
+            f"Subjects reference unknown studies: "
+            f"{sorted(unknown_studies)}"
+        )
+
+
+# --------------------------------------------------
+# Duplicate and missing result checks
+# --------------------------------------------------
+
 def check_duplicate_results(results, assay_type, issues):
+
     """Check for duplicate result records."""
 
     if assay_type == "PK":
-        # PK can have multiple timepoints per sample.
+
         timepoints = pd.to_numeric(
             results["timepoint_hr"],
             errors="coerce"
@@ -58,12 +132,13 @@ def check_duplicate_results(results, assay_type, issues):
         )
 
     else:
-        # ADA, TAB and NAB should have one result per sample.
+
         duplicate_mask = results["sample_id"].duplicated(
             keep=False
         )
 
     for index in results.index[duplicate_mask]:
+
         row = results.loc[index]
 
         add_issue(
@@ -78,6 +153,7 @@ def check_duplicate_results(results, assay_type, issues):
 
 
 def check_missing_results(samples, results, assay_type, issues):
+
     """Identify samples without corresponding result records."""
 
     samples_without_results = (
@@ -87,6 +163,7 @@ def check_missing_results(samples, results, assay_type, issues):
     severity = "WARNING" if assay_type == "PK" else "ERROR"
 
     for sample_id in samples_without_results:
+
         add_issue(
             issues,
             assay_type,
@@ -98,15 +175,18 @@ def check_missing_results(samples, results, assay_type, issues):
         )
 
 
+# --------------------------------------------------
+# ADA, TAB and NAB QC
+# --------------------------------------------------
 
 def qc_ada_tab_nab(results, assay_type, issues):
+
     """Run QC checks for ADA, TAB and NAB results."""
 
     for _, row in results.iterrows():
 
         sample_id = row["sample_id"]
 
-        # Normalise screening and confirmatory values.
         screening = normalise_text(
             pd.Series([row["screening"]])
         ).iloc[0]
@@ -115,7 +195,6 @@ def qc_ada_tab_nab(results, assay_type, issues):
             pd.Series([row["confirmatory"]])
         ).iloc[0]
 
-        # Explicitly handle missing values.
         screening_missing = pd.isna(screening)
         confirmatory_missing = pd.isna(confirmatory)
 
@@ -127,7 +206,8 @@ def qc_ada_tab_nab(results, assay_type, issues):
             )
         )
 
-        # 1. Validate screening result.
+        # 1. Screening validation
+
         valid_screening = {"positive", "negative"}
 
         if screening_missing or screening not in valid_screening:
@@ -144,7 +224,8 @@ def qc_ada_tab_nab(results, assay_type, issues):
 
             continue
 
-        # 2. Validate confirmatory result.
+        # 2. Confirmatory validation
+
         valid_confirmatory = {"positive", "negative"}
 
         if screening == "negative":
@@ -189,7 +270,8 @@ def qc_ada_tab_nab(results, assay_type, issues):
                     "Confirmatory must be Positive or Negative."
                 )
 
-        # 3. Validate titer.
+        # 3. Titer validation
+
         confirmatory_positive = (
             screening == "positive"
             and not confirmatory_missing
@@ -243,7 +325,8 @@ def qc_ada_tab_nab(results, assay_type, issues):
                 "and confirmatory results are Positive."
             )
 
-        # 4. NAB-specific inhibition percentage.
+        # 4. NAB inhibition percentage
+
         if assay_type == "NAB":
 
             inhibition = pd.to_numeric(
@@ -278,20 +361,27 @@ def qc_ada_tab_nab(results, assay_type, issues):
                 )
 
 
+# --------------------------------------------------
+# PK QC
+# --------------------------------------------------
+
 def qc_pk(results, issues):
+
     """Run QC checks for PK results."""
 
     for _, row in results.iterrows():
 
         sample_id = row["sample_id"]
 
-        # 1. Timepoint validation.
+        # 1. Timepoint validation
+
         timepoint = pd.to_numeric(
             pd.Series([row["timepoint_hr"]]),
             errors="coerce"
         ).iloc[0]
 
         if pd.isna(timepoint) or timepoint < 0:
+
             add_issue(
                 issues,
                 "PK",
@@ -302,13 +392,15 @@ def qc_pk(results, issues):
                 "Timepoint must be a non-negative number."
             )
 
-        # 2. Concentration validation.
+        # 2. Concentration validation
+
         concentration = pd.to_numeric(
             pd.Series([row["concentration_ng_ml"]]),
             errors="coerce"
         ).iloc[0]
 
         if pd.isna(concentration) or concentration < 0:
+
             add_issue(
                 issues,
                 "PK",
@@ -319,12 +411,14 @@ def qc_pk(results, issues):
                 "Concentration must be a non-negative number."
             )
 
-        # 3. BLQ flag validation.
+        # 3. BLQ flag validation
+
         blq_flag = normalise_text(
             pd.Series([row["blq_flag"]])
         ).iloc[0]
 
         if pd.isna(blq_flag) or blq_flag not in {"y", "n"}:
+
             add_issue(
                 issues,
                 "PK",
@@ -336,36 +430,37 @@ def qc_pk(results, issues):
             )
 
 
+# --------------------------------------------------
+# Main QC function
+# --------------------------------------------------
+
 def run_qc(data):
     """
-    Execute QC checks across all ingested assays.
+    Execute QC checks across all standardised assays.
 
-    Parameters
-    ----------
-    data : dict
-        Output returned by ingestion.ingest_all()
-
-    Returns
-    -------
-    dict
-        {
-            "passed": bool,
-            "summary": DataFrame,
-            "issues": DataFrame
-        }
+    Returns:
+        passed: Boolean
+        summary: DataFrame
+        issues: DataFrame
     """
 
-    if not isinstance(data, dict):
-        raise QCError("Input must be a dictionary.")
-
-    if "assays" not in data or "subjects" not in data:
-        raise QCError(
-            "Input must contain 'subjects' and 'assays'."
-        )
+    validate_qc_input(data)
 
     issues = []
 
     for assay_type, assay_data in data["assays"].items():
+
+        assay_type = str(assay_type).upper()
+
+        if assay_type not in {"ADA", "TAB", "NAB", "PK"}:
+            raise QCError(
+                f"No QC rules defined for assay: {assay_type}"
+            )
+
+        if not isinstance(assay_data, dict):
+            raise QCError(
+                f"Invalid assay structure for {assay_type}."
+            )
 
         if "samples" not in assay_data or "results" not in assay_data:
             raise QCError(
@@ -374,6 +469,80 @@ def run_qc(data):
 
         samples = assay_data["samples"]
         results = assay_data["results"]
+
+        if not isinstance(samples, pd.DataFrame):
+            raise QCError(
+                f"Samples for {assay_type} must be a DataFrame."
+            )
+
+        if not isinstance(results, pd.DataFrame):
+            raise QCError(
+                f"Results for {assay_type} must be a DataFrame."
+            )
+
+        required_sample_columns = {"sample_id", "subject_id"}
+
+        required_result_columns = {"sample_id"}
+
+        if assay_type == "PK":
+            required_result_columns.update({
+                "timepoint_hr",
+                "concentration_ng_ml",
+                "blq_flag"
+            })
+        else:
+            required_result_columns.update({
+                "screening",
+                "confirmatory",
+                "titer"
+            })
+
+            if assay_type == "NAB":
+                required_result_columns.add("inhibition_percent")
+
+        missing = required_sample_columns - set(samples.columns)
+
+        if missing:
+            raise QCError(
+                f"Missing sample columns for {assay_type}: "
+                f"{sorted(missing)}"
+            )
+
+        missing = required_result_columns - set(results.columns)
+
+        if missing:
+            raise QCError(
+                f"Missing result columns for {assay_type}: "
+                f"{sorted(missing)}"
+            )
+
+        # Check sample-subject relationships
+
+        valid_subject_ids = set(data["subjects"]["subject_id"])
+
+        unknown_subjects = (
+            set(samples["subject_id"].dropna()) - valid_subject_ids
+        )
+
+        if unknown_subjects:
+            raise QCError(
+                f"{assay_type} samples reference unknown subjects: "
+                f"{sorted(unknown_subjects)}"
+            )
+
+        # Check result-sample relationships
+
+        valid_sample_ids = set(samples["sample_id"].dropna())
+
+        unknown_samples = (
+            set(results["sample_id"].dropna()) - valid_sample_ids
+        )
+
+        if unknown_samples:
+            raise QCError(
+                f"{assay_type} results reference unknown samples: "
+                f"{sorted(unknown_samples)}"
+            )
 
         check_duplicate_results(
             results,
@@ -400,12 +569,8 @@ def run_qc(data):
 
             qc_pk(results, issues)
 
-        else:
-            raise QCError(
-                f"No QC rules defined for assay: {assay_type}"
-            )
+    # Convert findings into a DataFrame
 
-    # Convert findings into a DataFrame.
     issue_columns = [
         "assay",
         "sample_id",
@@ -420,10 +585,13 @@ def run_qc(data):
         columns=issue_columns
     )
 
-    # Generate summary for every assay, including clean assays.
+    # Generate summary
+
     summary_records = []
 
     for assay_type, assay_data in data["assays"].items():
+
+        assay_type = str(assay_type).upper()
 
         assay_issues = issues_df[
             issues_df["assay"] == assay_type
@@ -454,28 +622,40 @@ def run_qc(data):
     ).any()
 
     return {
-        "passed": passed,
+        "passed": bool(passed),
         "summary": summary_df,
         "issues": issues_df
     }
 
 
+# --------------------------------------------------
+# Standalone execution
+# --------------------------------------------------
+
 if __name__ == "__main__":
 
-    from ingestion import ingest_all
+    from src.ingestion import ingest_all
+    from src.standardisation import standardise_data
 
     try:
-        data = ingest_all()
 
-        qc_results = run_qc(data)
+        raw_data = ingest_all()
+        clean_data = standardise_data(raw_data)
+
+        qc_results = run_qc(clean_data)
 
         print("\nQC PASSED:", qc_results["passed"])
 
         print("\nQC SUMMARY:")
-        print(qc_results["summary"])
+        print(qc_results["summary"].to_string(index=False))
 
         print("\nQC ISSUES:")
-        print(qc_results["issues"])
+
+        if qc_results["issues"].empty:
+            print("No issues found.")
+        else:
+            print(qc_results["issues"].to_string(index=False))
 
     except Exception as error:
         print(f"Pipeline failed: {error}")
+        raise

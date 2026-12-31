@@ -11,6 +11,11 @@ SUPPORTED_ASSAYS = {"ADA", "TAB", "NAB", "PK"}
 
 
 # Expected columns in each input file
+STUDY_COLUMNS = {
+    "study_id",
+    "study_name",
+}
+
 SUBJECT_COLUMNS = {
     "subject_id",
     "study_id",
@@ -61,17 +66,17 @@ class IngestionError(Exception):
 
 
 def read_input_file(file_path):
-    """
-    Read a CSV file and normalise column-name whitespace.
+    """Read a CSV file and normalise column-name whitespace."""
 
-    Original data values are not modified here.
-    """
     try:
         df = pd.read_csv(file_path)
+
     except FileNotFoundError:
         raise IngestionError(f"File not found: {file_path}")
+
     except pd.errors.EmptyDataError:
         raise IngestionError(f"File is empty: {file_path}")
+
     except pd.errors.ParserError as error:
         raise IngestionError(
             f"Could not parse CSV file {file_path}: {error}"
@@ -80,7 +85,9 @@ def read_input_file(file_path):
     df.columns = df.columns.str.strip()
 
     if df.empty:
-        raise IngestionError(f"File contains no data rows: {file_path}")
+        raise IngestionError(
+            f"File contains no data rows: {file_path}"
+        )
 
     return df
 
@@ -105,7 +112,6 @@ def validate_identifiers(df, column, file_path, unique=False):
             f"Missing values found in '{column}' in {file_path}"
         )
 
-    # Convert identifiers to strings to preserve their identity.
     df[column] = df[column].astype("string").str.strip()
 
     if (df[column] == "").any():
@@ -120,11 +126,8 @@ def validate_identifiers(df, column, file_path, unique=False):
 
 
 def find_results_file(results_dir, assay_type):
-    """
-    Locate the assay results CSV.
+    """Locate the assay results CSV."""
 
-    Filename matching is case-insensitive.
-    """
     expected_name = f"{assay_type}_results.csv".lower()
 
     matching_files = [
@@ -146,8 +149,43 @@ def find_results_file(results_dir, assay_type):
     return matching_files[0]
 
 
-def load_subject_metadata(input_dir):
-    """Load and validate common subject metadata."""
+def load_study_metadata(input_dir):
+    """Load and validate common study metadata."""
+
+    file_path = input_dir / "study_metadata.csv"
+
+    studies = read_input_file(file_path)
+
+    validate_columns(studies, STUDY_COLUMNS, file_path)
+
+    validate_identifiers(
+        studies,
+        "study_id",
+        file_path,
+        unique=True
+    )
+
+    if studies["study_name"].isna().any():
+        raise IngestionError(
+            f"Missing study names found in {file_path}"
+        )
+
+    studies["study_name"] = (
+        studies["study_name"]
+        .astype("string")
+        .str.strip()
+    )
+
+    if (studies["study_name"] == "").any():
+        raise IngestionError(
+            f"Blank study names found in {file_path}"
+        )
+
+    return studies
+
+
+def load_subject_metadata(input_dir, studies):
+    """Load subjects and validate their study relationships."""
 
     file_path = input_dir / "subject_metadata.csv"
 
@@ -156,24 +194,34 @@ def load_subject_metadata(input_dir):
     validate_columns(subjects, SUBJECT_COLUMNS, file_path)
 
     validate_identifiers(
-        subjects, "subject_id", file_path, unique=True
+        subjects,
+        "subject_id",
+        file_path,
+        unique=True
     )
 
     validate_identifiers(
-        subjects, "study_id", file_path
+        subjects,
+        "study_id",
+        file_path
     )
+
+    known_studies = set(studies["study_id"])
+    subject_studies = set(subjects["study_id"])
+
+    unknown_studies = subject_studies - known_studies
+
+    if unknown_studies:
+        raise IngestionError(
+            "Subject metadata contains unknown study IDs: "
+            f"{list(unknown_studies)[:5]}"
+        )
 
     return subjects
 
 
 def load_assay_data(assay_type, input_dir, subjects):
-    """
-    Load metadata and results for one assay.
-
-    Returns a dictionary containing:
-        samples: sample metadata DataFrame
-        results: assay results DataFrame
-    """
+    """Load and validate metadata and results for one assay."""
 
     assay_type = assay_type.upper()
 
@@ -188,7 +236,6 @@ def load_assay_data(assay_type, input_dir, subjects):
     metadata_file = assay_dir / "metadata" / "sample_metadata.csv"
     results_dir = assay_dir / "results"
 
-    # Check required directories
     if not metadata_file.parent.is_dir():
         raise IngestionError(
             f"Metadata directory not found: {metadata_file.parent}"
@@ -199,13 +246,11 @@ def load_assay_data(assay_type, input_dir, subjects):
             f"Results directory not found: {results_dir}"
         )
 
-    # Read files
     samples = read_input_file(metadata_file)
 
     results_file = find_results_file(results_dir, assay_type)
     results = read_input_file(results_file)
 
-    # Validate columns
     validate_columns(samples, SAMPLE_COLUMNS, metadata_file)
 
     validate_columns(
@@ -214,7 +259,6 @@ def load_assay_data(assay_type, input_dir, subjects):
         results_file
     )
 
-    # Validate sample identifiers
     validate_identifiers(
         samples, "sample_id", metadata_file, unique=True
     )
@@ -260,20 +304,13 @@ def load_assay_data(assay_type, input_dir, subjects):
 
 def ingest_all(input_dir=DEFAULT_INPUT_DIR, assay_types=None):
     """
-    Ingest subject metadata and selected assay datasets.
-
-    If assay_types is None, all supported assays are loaded.
+    Ingest study metadata, subject metadata and assay datasets.
 
     Returns:
         {
+            "studies": DataFrame,
             "subjects": DataFrame,
-            "assays": {
-                "ADA": {
-                    "samples": DataFrame,
-                    "results": DataFrame
-                },
-                ...
-            }
+            "assays": {...}
         }
     """
 
@@ -287,26 +324,49 @@ def ingest_all(input_dir=DEFAULT_INPUT_DIR, assay_types=None):
     if assay_types is None:
         assay_types = sorted(SUPPORTED_ASSAYS)
     else:
-        assay_types = [assay.upper() for assay in assay_types]
+        assay_types = [
+            assay.upper().strip()
+            for assay in assay_types
+        ]
 
     if len(assay_types) != len(set(assay_types)):
-        raise IngestionError("Duplicate assay types were requested.")
+        raise IngestionError(
+            "Duplicate assay types were requested."
+        )
 
-    subjects = load_subject_metadata(input_dir)
+    unsupported = set(assay_types) - SUPPORTED_ASSAYS
 
+    if unsupported:
+        raise IngestionError(
+            f"Unsupported assay types: {sorted(unsupported)}"
+        )
+
+    # Load studies first
+    studies = load_study_metadata(input_dir)
+
+    # Then subjects
+    subjects = load_subject_metadata(
+        input_dir,
+        studies
+    )
+
+    # Finally assay datasets
     assay_data = {}
 
     for assay in assay_types:
+
         assay_data[assay] = load_assay_data(
             assay_type=assay,
             input_dir=input_dir,
-            subjects=subjects,
+            subjects=subjects
         )
 
     print("Ingestion completed successfully.")
+    print(f"Studies loaded: {len(studies)}")
     print(f"Subjects loaded: {len(subjects)}")
 
     for assay, data in assay_data.items():
+
         print(
             f"{assay}: "
             f"{len(data['samples'])} samples, "
@@ -314,6 +374,7 @@ def ingest_all(input_dir=DEFAULT_INPUT_DIR, assay_types=None):
         )
 
     return {
+        "studies": studies,
         "subjects": subjects,
         "assays": assay_data,
     }
@@ -324,8 +385,9 @@ if __name__ == "__main__":
     try:
         data = ingest_all()
 
-        # Example: access individual DataFrames
+        studies_df = data["studies"]
         subjects_df = data["subjects"]
+
         ada_samples_df = data["assays"]["ADA"]["samples"]
         ada_results_df = data["assays"]["ADA"]["results"]
 

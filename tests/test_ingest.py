@@ -114,8 +114,11 @@ def test_load_subject_metadata(tmp_path):
         tmp_path / "subject_metadata.csv",
         index=False
     )
-
-    subjects = load_subject_metadata(tmp_path)
+    studies = pd.DataFrame({
+        "study_id": ["STUDY_001"],
+        "study_name": ["Test Study"]
+    })
+    subjects = load_subject_metadata(tmp_path, studies)
 
     assert len(subjects) == 1
     assert subjects.iloc[0]["subject_id"] == "SUB_001"

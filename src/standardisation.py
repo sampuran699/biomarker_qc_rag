@@ -16,9 +16,20 @@ def clean_text(df, columns):
 
     for column in columns:
         df[column] = df[column].astype("string").str.strip()
-
-        # Convert empty strings to proper missing values
         df[column] = df[column].replace("", pd.NA)
+
+    return df
+
+
+def validate_nonblank(df, columns, dataframe_name):
+    """Ensure required identifier/text columns contain no missing values."""
+
+    for column in columns:
+        if df[column].isna().any():
+            raise StandardisationError(
+                f"Missing or blank values found in "
+                f"'{column}' in {dataframe_name}."
+            )
 
     return df
 
@@ -35,7 +46,6 @@ def standardise_category(series, allowed_values, column_name):
     }
 
     cleaned = series.astype("string").str.strip().str.lower()
-
     standardised = cleaned.map(lookup)
 
     invalid_mask = cleaned.notna() & standardised.isna()
@@ -52,12 +62,7 @@ def standardise_category(series, allowed_values, column_name):
 
 
 def convert_numeric(df, columns):
-    """
-    Convert specified columns to numeric types.
-
-    Missing values are preserved.
-    Invalid non-empty values raise an error.
-    """
+    """Convert specified columns to numeric types."""
 
     for column in columns:
 
@@ -71,9 +76,7 @@ def convert_numeric(df, columns):
         invalid_mask = original.notna() & converted.isna()
 
         if invalid_mask.any():
-            invalid_values = (
-                original[invalid_mask].unique().tolist()
-            )
+            invalid_values = original[invalid_mask].unique().tolist()
 
             raise StandardisationError(
                 f"Non-numeric values in '{column}': "
@@ -129,7 +132,6 @@ def convert_time(series, column_name):
             continue
 
         value = str(value).strip()
-
         parsed_time = None
 
         for fmt in accepted_formats:
@@ -156,6 +158,45 @@ def convert_time(series, column_name):
 
 
 # --------------------------------------------------
+# Study metadata
+# --------------------------------------------------
+
+def standardise_studies(studies):
+
+    df = studies.copy(deep=True)
+
+    required_columns = {
+        "study_id",
+        "study_name"
+    }
+
+    missing_columns = required_columns - set(df.columns)
+
+    if missing_columns:
+        raise StandardisationError(
+            f"Missing study columns: {sorted(missing_columns)}"
+        )
+
+    df = clean_text(
+        df,
+        ["study_id", "study_name"]
+    )
+
+    df = validate_nonblank(
+        df,
+        ["study_id", "study_name"],
+        "study metadata"
+    )
+
+    if df["study_id"].duplicated().any():
+        raise StandardisationError(
+            "Duplicate study IDs found."
+        )
+
+    return df
+
+
+# --------------------------------------------------
 # Subject metadata
 # --------------------------------------------------
 
@@ -167,6 +208,17 @@ def standardise_subjects(subjects):
         df,
         ["subject_id", "study_id", "sex"]
     )
+
+    df = validate_nonblank(
+        df,
+        ["subject_id", "study_id"],
+        "subject metadata"
+    )
+
+    if df["subject_id"].duplicated().any():
+        raise StandardisationError(
+            "Duplicate subject IDs found."
+        )
 
     df["sex"] = standardise_category(
         df["sex"],
@@ -205,6 +257,17 @@ def standardise_samples(samples):
         df,
         ["sample_id", "subject_id", "visit"]
     )
+
+    df = validate_nonblank(
+        df,
+        ["sample_id", "subject_id"],
+        "sample metadata"
+    )
+
+    if df["sample_id"].duplicated().any():
+        raise StandardisationError(
+            "Duplicate sample IDs found."
+        )
 
     # Normalise visit formatting
     df["visit"] = (
@@ -263,6 +326,12 @@ def standardise_immunogenicity_results(results, assay_type):
 
     df = clean_text(df, text_columns)
 
+    df = validate_nonblank(
+        df,
+        ["sample_id"],
+        f"{assay_type} results"
+    )
+
     for column in ["screening", "confirmatory"]:
 
         df[column] = standardise_category(
@@ -295,6 +364,12 @@ def standardise_pk_results(results):
         ["sample_id", "blq_flag"]
     )
 
+    df = validate_nonblank(
+        df,
+        ["sample_id"],
+        "PK results"
+    )
+
     df = convert_numeric(
         df,
         ["timepoint_hr", "concentration_ng_ml"]
@@ -313,9 +388,7 @@ def standardise_pk_results(results):
 # Main standardisation function
 # --------------------------------------------------
 
-
 def standardise_data(data):
-
     """
     Standardise all DataFrames returned by ingest_all().
 
@@ -329,14 +402,22 @@ def standardise_data(data):
             "Input data must be a dictionary."
         )
 
-    if "subjects" not in data:
+    required_keys = {
+        "studies",
+        "subjects",
+        "assays"
+    }
+
+    missing_keys = required_keys - set(data.keys())
+
+    if missing_keys:
         raise StandardisationError(
-            "Missing subjects data."
+            f"Missing input data sections: {sorted(missing_keys)}"
         )
 
-    if "assays" not in data:
+    if not isinstance(data["studies"], pd.DataFrame):
         raise StandardisationError(
-            "Missing assays data."
+            "Studies data must be a DataFrame."
         )
 
     if not isinstance(data["subjects"], pd.DataFrame):
@@ -347,6 +428,21 @@ def standardise_data(data):
     if not isinstance(data["assays"], dict):
         raise StandardisationError(
             "Assays data must be a dictionary."
+        )
+
+    # Validate study columns
+    required_study_columns = {
+        "study_id",
+        "study_name"
+    }
+
+    missing_columns = (
+        required_study_columns - set(data["studies"].columns)
+    )
+
+    if missing_columns:
+        raise StandardisationError(
+            f"Missing study columns: {sorted(missing_columns)}"
         )
 
     # Validate subject columns
@@ -368,15 +464,44 @@ def standardise_data(data):
 
     standardised = {}
 
+    # Standardise study metadata
+    standardised["studies"] = standardise_studies(
+        data["studies"]
+    )
+
     # Standardise subject metadata
     standardised["subjects"] = standardise_subjects(
         data["subjects"]
     )
 
+    # Validate subject-study relationships
+    valid_study_ids = set(
+        standardised["studies"]["study_id"].dropna()
+    )
+
+    subject_study_ids = set(
+        standardised["subjects"]["study_id"].dropna()
+    )
+
+    unknown_study_ids = subject_study_ids - valid_study_ids
+
+    if unknown_study_ids:
+        raise StandardisationError(
+            f"Subjects reference unknown study IDs: "
+            f"{sorted(unknown_study_ids)}"
+        )
+
     standardised["assays"] = {}
 
     # Standardise each assay
     for assay_type, assay_data in data["assays"].items():
+
+        assay_type = str(assay_type).upper()
+
+        if assay_type not in {"ADA", "TAB", "NAB", "PK"}:
+            raise StandardisationError(
+                f"Unsupported assay: {assay_type}"
+            )
 
         if not isinstance(assay_data, dict):
             raise StandardisationError(
@@ -403,6 +528,23 @@ def standardise_data(data):
             assay_data["samples"]
         )
 
+        # Validate sample-subject relationships
+        valid_subject_ids = set(
+            standardised["subjects"]["subject_id"]
+        )
+
+        sample_subject_ids = set(
+            samples["subject_id"]
+        )
+
+        unknown_subject_ids = sample_subject_ids - valid_subject_ids
+
+        if unknown_subject_ids:
+            raise StandardisationError(
+                f"{assay_type} samples reference unknown subjects: "
+                f"{sorted(unknown_subject_ids)}"
+            )
+
         # Standardise assay results
         results = assay_data["results"].copy(deep=True)
 
@@ -417,9 +559,16 @@ def standardise_data(data):
 
             results = standardise_pk_results(results)
 
-        else:
+        # Validate result-sample relationships
+        valid_sample_ids = set(samples["sample_id"])
+        result_sample_ids = set(results["sample_id"])
+
+        unknown_sample_ids = result_sample_ids - valid_sample_ids
+
+        if unknown_sample_ids:
             raise StandardisationError(
-                f"Unsupported assay: {assay_type}"
+                f"{assay_type} results reference unknown samples: "
+                f"{sorted(unknown_sample_ids)}"
             )
 
         standardised["assays"][assay_type] = {

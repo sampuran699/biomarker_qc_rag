@@ -7,6 +7,11 @@ from src.qc import run_qc
 
 def make_test_data(assay, results):
 
+    studies = pd.DataFrame({
+        "study_id": ["STUDY_001"],
+        "study_name": ["Test Study"]
+    })
+
     subjects = pd.DataFrame({
         "subject_id": ["SUB_001"],
         "study_id": ["STUDY_001"],
@@ -23,6 +28,7 @@ def make_test_data(assay, results):
     })
 
     return {
+        "studies": studies,
         "subjects": subjects,
         "assays": {
             assay: {
